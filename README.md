@@ -39,6 +39,15 @@ Ported demos (all upstream code, no forks):
 | `l1_dynamic_island` | L1 + L2 | music capsule with spring transitions, touch |
 | `l3_meters` | L3 | five auto-cycling gauges with `NumberFlow` readings |
 | `l3_settings` | L2 + L3 | touch settings: inertial scroll, sliders, theme, reset dialog |
+| `l1_m3_chat` | L1 + L2 | M3 Expressive chat; ported, off by default (see below) |
+| `l1_cover_flow` | L1 + L2 | iPod-style cover flow + click wheel; ported, off by default |
+
+Apps are initialised **once** and stay resident: re-running `Init()` on every visit cost 6-12 s on
+the two heavy demos and showed up as a frozen screen, so only the first activation pays it.
+
+Each app can also run on its own logical canvas (`AppEntry::canvas_w/h` in `main/ui/example_host.cc`):
+the compositor rasterizes at that size and PPA upscales into the panel, which is how the two heavy
+demos are given 480x480 / 320x240 instead of 720x720.
 
 App switching: every 25 s (`CONFIG_APP_UI_AUTO_CYCLE_MS`), or tap the top-left 96x96 corner for
 the next app, long-press it for the previous one. Telemetry is one line per 2 s:
@@ -59,6 +68,28 @@ python3 third_party/mooncake_ui/examples/apps/l3_settings/prepare_assets.py \
 `l3_meters` and `l1_thinking_orb` take `--baker <path to bake_font.py>` instead, and
 `l1_dynamic_island` takes `--bakers` without `--fallback`. Do not pass `--fallback` for a real
 build: it emits stub headers with `kHasBakedFont == false`.
+
+### Heavy demos: ported, measured, off by default
+
+`l1_m3_chat` and `l1_cover_flow` build and run, but the software rasterizer cannot feed them at a
+usable rate on this board, so they are compiled in and kept **out of the rotation**
+(`CONFIG_APP_UI_HEAVY_APPS`, default `n`). Measured on device:
+
+| app | canvas | init | first frame | steady | breakdown |
+|---|---|---|---|---|---|
+| `l1_m3_chat` | 720x720, sprite cache on | 11.5 s | 309 ms | 3-7 fps | draw 30-58 ms, raster 16-46 ms |
+| `l1_m3_chat` | 480x480, sprite cache off | (once) | 0.3 s | **7 fps** | draw 15 ms, raster 100-106 ms |
+| `l1_cover_flow` | 720x720 | 6.5 s | 1.8 s | 0.4-1 fps | draw 28-340 ms, raster 1.2-1.8 s |
+| `l1_cover_flow` | 320x240 + 2x PPA upscale | 6.5 s | 0.2-1.2 fps | 0.2-1.2 fps | draw 26-65 ms, raster 200-440 ms |
+| `l1_cover_flow` | 320x240 + shelf cache | 16.4 s | - | 0.2-1.2 fps | cache made init 2.5x worse, no per-frame gain |
+
+Cover flow costs ~4.3 us/px (perspective mesh + bilinear sampling + reflection blur over the whole
+canvas) against ~33 ns/px for the confetti quads, and it redraws its full canvas every frame, so
+shrinking the canvas does not rescue it. Chat is dominated by per-frame text/bubble re-layout plus
+the effects pass; disabling its precomposited glyph sprites trades a 11.5 s init for a 2-3x slower
+raster, so the sprite cache stays on.
+
+Turn them on with `idf.py menuconfig -> smart86box monitor -> Include l1_m3_chat and l1_cover_flow`.
 
 ### Memory split: internal SRAM vs PSRAM
 

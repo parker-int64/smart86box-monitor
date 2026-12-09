@@ -5,6 +5,8 @@ set(S86_APPS
     l1_dynamic_island
     l3_meters
     l3_settings
+    l1_m3_chat
+    l1_cover_flow
 )
 
 set(S86_APP_ENTRY_l1_benchmark GetL1BenchmarkApp)
@@ -13,6 +15,8 @@ set(S86_APP_ENTRY_l1_thinking_orb GetL1ThinkingOrbApp)
 set(S86_APP_ENTRY_l1_dynamic_island GetL1DynamicIslandApp)
 set(S86_APP_ENTRY_l3_meters GetL3MetersApp)
 set(S86_APP_ENTRY_l3_settings GetL3SettingsApp)
+set(S86_APP_ENTRY_l1_m3_chat GetL1M3ChatApp)
+set(S86_APP_ENTRY_l1_cover_flow GetL1CoverFlowApp)
 
 set(S86_APP_SRCS)
 set(S86_APP_INCLUDE_DIRS
@@ -69,6 +73,12 @@ idf_component_register(
         log
         mooncake_ui
 )
+
+# Cover Flow: portrait shell chrome off, shelf cache off (measured: cache made
+# the one-off init 16 s and did not reduce the per-frame cost).
+target_compile_definitions(${COMPONENT_LIB} PRIVATE
+    MCUI_COVER_FLOW_SHELL_CHROME=0
+    MCUI_COVER_FLOW_SHELF_CACHE=0)
 
 target_compile_options(${COMPONENT_LIB} PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti;-std=gnu++20>)

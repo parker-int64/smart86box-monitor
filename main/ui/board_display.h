@@ -31,6 +31,19 @@ class BoardDisplayBackend final : public mcui::render::IDisplayBackend {
    * unfragmented) and again from the UI task. */
   bool Init();
 
+  /* Run the compositor on a smaller logical canvas and let PPA upscale it into
+   * the panel. Heavy demos are designed for 320x240 / ~480 px canvases; drawing
+   * them at 720x720 costs 5-7x the pixels for the same visual result. */
+  struct CanvasGeometry {
+    int16_t width = 0;
+    int16_t height = 0;
+    int16_t scale = 1;
+    int16_t offset_x = 0;
+    int16_t offset_y = 0;
+  };
+  bool ConfigureCanvas(int16_t logical_w, int16_t logical_h, uint16_t letterbox_rgb565);
+  const CanvasGeometry& canvas() const { return canvas_; }
+
   mcui::render::DisplayCaps Caps() const override;
   mcui::render::Surface PrimaryStripSurface() const;
   mcui::render::Surface SecondaryStripSurface() const;
@@ -42,11 +55,12 @@ class BoardDisplayBackend final : public mcui::render::IDisplayBackend {
    * luminance thumbnail plus a pixel hash: textual proof of what is on glass. */
   void DumpThumbnail();
 
-  bool present_ok() const { return present_ok_; }
   int64_t present_us() const { return present_us_; }
   uint32_t ppa_submits() const { return ppa_submits_; }
   uint32_t cpu_submits() const { return cpu_submits_; }
   int16_t strip_height() const { return strip_height_; }
+  int16_t strip_width() const { return strip_width_; }
+  bool present_ok() const { return present_ok_; }
 
   void BeginFrame(const mcui::render::Rect& dirty) override;
   void WaitSurfaceReady(const mcui::render::Surface& surface) override;
@@ -83,9 +97,11 @@ class BoardDisplayBackend final : public mcui::render::IDisplayBackend {
   std::size_t frame_bytes_ = 0;
   std::size_t strip_bytes_ = 0;
   int64_t present_us_ = 0;
+  CanvasGeometry canvas_{};
   int16_t width_ = 0;
   int16_t height_ = 0;
   int16_t strip_height_ = 0;
+  int16_t strip_width_ = 0;
   bool strips_in_internal_ram_ = false;
   bool present_ok_ = true;
   bool initialized_ = false;

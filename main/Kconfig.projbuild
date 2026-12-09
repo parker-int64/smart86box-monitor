@@ -42,4 +42,13 @@ menu "smart86box monitor"
         bool "Rasterize on both cores (CPU0 UI + CPU1 worker)"
         default y
 
+    config APP_UI_HEAVY_APPS
+        bool "Include l1_m3_chat and l1_cover_flow in the demo rotation"
+        default n
+        help
+            Both port cleanly but are far too heavy for this board's software
+            rasterizer at 720x720: measured 7 fps (chat, 480x480 canvas) and
+            0.2-1.2 fps (cover flow, 320x240 canvas, 2x PPA upscale). They stay
+            compiled in, just out of the automatic rotation.
+
 endmenu

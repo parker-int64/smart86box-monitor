@@ -64,11 +64,16 @@ bool BoardDisplayBackend::Init()
         strip_sem_[i] = xSemaphoreCreateBinaryStatic(&strip_sem_storage_[i]);
     }
 
+    InitPpa();
+    /* Strips live for the whole boot: 720 wide x 24 rows, reused by every
+     * canvas size (the compositor packs narrower canvases into them). */
+    canvas_ = {width_, height_, 1, 0, 0};
     if (!AllocateStripBuffers()) {
         return false;
     }
-
-    InitPpa();
+    if (!ConfigureCanvas(width_, height_, 0x0000)) {
+        return false;
+    }
     initialized_ = true;
     ESP_LOGI(TAG,
              "DPI %dx%d ready, 2x %dx%d %s strips (%u B each), scanout %s, free_int %u KB",
@@ -80,10 +85,49 @@ bool BoardDisplayBackend::Init()
 
 DisplayCaps BoardDisplayBackend::Caps() const
 {
+    const int16_t w = canvas_.width > 0 ? canvas_.width : width_;
+    const int16_t h = canvas_.height > 0 ? canvas_.height : height_;
     if (ppa_client_ == nullptr) {
-        return {width_, height_, 1, 1, PixelFormat::kRgb565, nullptr};
+        return {w, h, 1, 1, PixelFormat::kRgb565, nullptr};
     }
-    return {width_, height_, kPpaAlignment, 1, PixelFormat::kRgb565, nullptr};
+    return {w, h, kPpaAlignment, 1, PixelFormat::kRgb565, nullptr};
+}
+
+bool BoardDisplayBackend::ConfigureCanvas(int16_t logical_w, int16_t logical_h,
+                                          uint16_t letterbox_rgb565)
+{
+    if (logical_w <= 0 || logical_h <= 0 || logical_w > width_ || logical_h > height_) {
+        return false;
+    }
+    DrainPpa();
+
+    int16_t scale = std::min<int16_t>(width_ / logical_w, height_ / logical_h);
+    if (scale < 1) {
+        scale = 1;
+    }
+    canvas_.width = logical_w;
+    canvas_.height = logical_h;
+    canvas_.scale = scale;
+    canvas_.offset_x = static_cast<int16_t>((width_ - logical_w * scale) / 2);
+    canvas_.offset_y = static_cast<int16_t>((height_ - logical_h * scale) / 2);
+
+    /* Strips are allocated once for the largest canvas (panel width x 24 rows)
+     * and reused: the compositor packs any narrower canvas into the buffer, and
+     * reallocating on every switch makes the internal-RAM fit a lottery
+     * (it once landed on 64 rows, which is the slow configuration). */
+
+    /* Letterbox first: the app only paints inside its own canvas. */
+    for (std::size_t i = 0; i < frame_bytes_ / 2; i++) {
+        scanout_buffer_[i] = letterbox_rgb565;
+    }
+    if (!SyncScanoutRows(0, height_)) {
+        return false;
+    }
+
+    ESP_LOGI(TAG, "canvas %dx%d -> x%d at (%d,%d), strips %dx%d, %u B each", canvas_.width,
+             canvas_.height, canvas_.scale, canvas_.offset_x, canvas_.offset_y, canvas_.width,
+             strip_height_, (unsigned)strip_bytes_);
+    return true;
 }
 
 Surface BoardDisplayBackend::PrimaryStripSurface() const { return MakeStripSurface(0); }
@@ -98,8 +142,13 @@ bool BoardDisplayBackend::ReadTouch(Point& point)
     if (touch_read(&state) != ESP_OK || state.points == 0) {
         return false;
     }
-    point = {static_cast<int16_t>(std::clamp<int>(state.x, 0, width_ - 1)),
-             static_cast<int16_t>(std::clamp<int>(state.y, 0, height_ - 1))};
+    const int scale = canvas_.scale > 0 ? canvas_.scale : 1;
+    const int lx = (static_cast<int>(state.x) - canvas_.offset_x) / scale;
+    const int ly = (static_cast<int>(state.y) - canvas_.offset_y) / scale;
+    const int16_t max_x = (canvas_.width > 0 ? canvas_.width : width_) - 1;
+    const int16_t max_y = (canvas_.height > 0 ? canvas_.height : height_) - 1;
+    point = {static_cast<int16_t>(std::clamp<int>(lx, 0, max_x)),
+             static_cast<int16_t>(std::clamp<int>(ly, 0, max_y))};
     return true;
 }
 
@@ -250,12 +299,17 @@ int BoardDisplayBackend::SlotIndex(const Surface& surface) const
 
 bool BoardDisplayBackend::AllocateStripBuffers()
 {
+    for (auto*& buf : strip_buffers_) {
+        heap_caps_free(buf);
+        buf = nullptr;
+    }
     /* Measured on this board: 24 rows (34.5 KB) is the sweet spot. 32 rows
      * (46 KB) is ~4x slower end to end, 16 rows is ~5% slower than 24. */
     constexpr std::array<int16_t, 2> kCandidateHeights = {24, 16};
     const std::size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    const int16_t canvas_h = height_;
     for (int16_t candidate : kCandidateHeights) {
-        const int16_t rows = std::min(candidate, height_);
+        const int16_t rows = std::min(candidate, canvas_h);
         const std::size_t raw_bytes = static_cast<std::size_t>(width_) * rows * sizeof(uint16_t);
         const std::size_t aligned_bytes = (raw_bytes + kStripAlignBytes - 1) & ~(kStripAlignBytes - 1);
         if (aligned_bytes * 2 + kMinFreeInternalAfterStrips > free_internal) {
@@ -268,6 +322,7 @@ bool BoardDisplayBackend::AllocateStripBuffers()
         if (a != nullptr && b != nullptr) {
             strip_buffers_ = {a, b};
             strip_height_ = rows;
+            strip_width_ = width_;
             strip_bytes_ = aligned_bytes;
             strips_in_internal_ram_ = true;
             return true;
@@ -276,7 +331,7 @@ bool BoardDisplayBackend::AllocateStripBuffers()
         heap_caps_free(b);
     }
 
-    const int16_t fallback_rows = std::min<int16_t>(64, height_);
+    const int16_t fallback_rows = std::min<int16_t>(64, canvas_h);
     const std::size_t raw_bytes = static_cast<std::size_t>(width_) * fallback_rows * sizeof(uint16_t);
     const std::size_t aligned_bytes = (raw_bytes + kStripAlignBytes - 1) & ~(kStripAlignBytes - 1);
     auto* a = static_cast<uint16_t*>(
@@ -291,6 +346,7 @@ bool BoardDisplayBackend::AllocateStripBuffers()
     }
     strip_buffers_ = {a, b};
     strip_height_ = fallback_rows;
+    strip_width_ = width_;
     strip_bytes_ = aligned_bytes;
     strips_in_internal_ram_ = false;
     return true;
@@ -399,12 +455,14 @@ esp_err_t BoardDisplayBackend::SubmitPpaAsync(const Rect& area, const Surface& s
     config.out.buffer_size = static_cast<uint32_t>(frame_bytes_);
     config.out.pic_w = static_cast<uint32_t>(width_);
     config.out.pic_h = static_cast<uint32_t>(height_);
-    config.out.block_offset_x = static_cast<uint32_t>(area.x);
-    config.out.block_offset_y = static_cast<uint32_t>(area.y);
+    config.out.block_offset_x =
+        static_cast<uint32_t>(canvas_.offset_x + area.x * canvas_.scale);
+    config.out.block_offset_y =
+        static_cast<uint32_t>(canvas_.offset_y + area.y * canvas_.scale);
     config.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
     config.rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
-    config.scale_x = 1.0f;
-    config.scale_y = 1.0f;
+    config.scale_x = canvas_.scale;
+    config.scale_y = canvas_.scale;
     config.alpha_update_mode = PPA_ALPHA_NO_CHANGE;
     config.mode = PPA_TRANS_MODE_NON_BLOCKING;
     config.user_data = strip_sem_[slot];
@@ -413,15 +471,26 @@ esp_err_t BoardDisplayBackend::SubmitPpaAsync(const Rect& area, const Surface& s
 
 bool BoardDisplayBackend::SubmitCpu(const Rect& area, const Surface& src) const
 {
-    const std::size_t row_bytes = static_cast<std::size_t>(area.width) * sizeof(uint16_t);
+    const int scale = canvas_.scale > 0 ? canvas_.scale : 1;
     for (int y = 0; y < area.height; ++y) {
         const auto* row = reinterpret_cast<const uint16_t*>(src.RowBytes(y));
         if (row == nullptr) {
             return false;
         }
-        std::memcpy(scanout_buffer_ + (std::size_t)(area.y + y) * width_ + area.x, row, row_bytes);
+        for (int dy = 0; dy < scale; ++dy) {
+            uint16_t* out = scanout_buffer_ +
+                            (std::size_t)(canvas_.offset_y + (area.y + y) * scale + dy) * width_ +
+                            canvas_.offset_x + area.x * scale;
+            for (int x = 0; x < area.width; ++x) {
+                const uint16_t color = row[x];
+                for (int dx = 0; dx < scale; ++dx) {
+                    out[x * scale + dx] = color;
+                }
+            }
+        }
     }
-    return SyncScanoutRows(area.y, area.Bottom());
+    return SyncScanoutRows(canvas_.offset_y + area.y * scale,
+                           canvas_.offset_y + area.Bottom() * scale);
 }
 
 }  // namespace s86

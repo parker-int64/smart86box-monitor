@@ -29,6 +29,8 @@ IExampleApp& GetL3MetersApp();
 IExampleApp& GetL3SettingsApp();
 IExampleApp& GetL1DynamicIslandApp();
 IExampleApp& GetL1ThinkingOrbApp();
+IExampleApp& GetL1M3ChatApp();
+IExampleApp& GetL1CoverFlowApp();
 }  // namespace mcui::examples
 
 namespace s86 {
@@ -42,15 +44,24 @@ const char* kTag = "ui.host";
 struct AppEntry {
   const char* name;
   examples::IExampleApp& (*get)();
+  /* Logical canvas. 0 = native panel size. The two asset-heavy demos are
+   * designed for 320x240 / ~480 px and are upscaled by PPA instead of being
+   * rasterized at 720x720 (5-7x the pixels for the same picture). */
+  int16_t canvas_w;
+  int16_t canvas_h;
 };
 
 constexpr AppEntry kApps[] = {
-    {"l1_benchmark", examples::GetL1BenchmarkApp},
-    {"l1_confetti", examples::GetL1ConfettiApp},
-    {"l1_thinking_orb", examples::GetL1ThinkingOrbApp},
-    {"l1_dynamic_island", examples::GetL1DynamicIslandApp},
-    {"l3_meters", examples::GetL3MetersApp},
-    {"l3_settings", examples::GetL3SettingsApp},
+    {"l1_benchmark", examples::GetL1BenchmarkApp, 0, 0},
+    {"l1_confetti", examples::GetL1ConfettiApp, 0, 0},
+    {"l1_thinking_orb", examples::GetL1ThinkingOrbApp, 0, 0},
+    {"l1_dynamic_island", examples::GetL1DynamicIslandApp, 0, 0},
+    {"l3_meters", examples::GetL3MetersApp, 0, 0},
+    {"l3_settings", examples::GetL3SettingsApp, 0, 0},
+#if CONFIG_APP_UI_HEAVY_APPS
+    {"l1_m3_chat", examples::GetL1M3ChatApp, 480, 480},
+    {"l1_cover_flow", examples::GetL1CoverFlowApp, 320, 240},
+#endif
 };
 constexpr std::size_t kAppCount = sizeof(kApps) / sizeof(kApps[0]);
 
@@ -105,6 +116,7 @@ class Host {
 
  private:
   void FeedInput(uint32_t now_ms);
+  void CreateCompositor();
 
   BoardDisplayBackend& backend_;
   DisplayCaps caps_;
@@ -116,12 +128,14 @@ class Host {
   StaticDisplayList<384> current_{};
   StaticDisplayList<384> history_{};
   Compositor* compositor_ = nullptr;
+  CompositorConfig config_{};
   std::size_t active_ = 0;
   int64_t switch_deadline_us_ = 0;
   render::Point touch_position_{};
   bool touched_ = false;
   bool pressed_in_corner_ = false;
   std::array<bool, kAppCount> thumbed_{};
+  std::array<bool, kAppCount> initialized_{};
   int64_t app_start_us_ = 0;
   uint32_t frames_since_switch_ = 0;
   int64_t press_start_us_ = 0;
@@ -175,13 +189,22 @@ bool Host::Init()
   config.effects_scratch = {effects_storage_.AllocRaw(kEffectsBytes), kEffectsBytes};
 #endif
   config.mode = RenderMode::kPartialStrip;
+  config_ = config;
+  return true;
+}
+
+void Host::CreateCompositor()
+{
+  delete compositor_;
+  CompositorConfig config = config_;
   config.primary_surface = backend_.PrimaryStripSurface();
   config.secondary_surface = backend_.SecondaryStripSurface();
   config.prev_cmd_storage = history_.List().MutableData();
   config.prev_cmd_capacity = history_.List().Capacity();
   config.dirty_config.full_frame_threshold_percent = 85;
   compositor_ = new Compositor(backend_, *rasterizer_, config);
-  return true;
+  compositor_->InvalidateAll();
+  history_.List().Clear();
 }
 
 void Host::SwitchTo(std::size_t index)
@@ -195,11 +218,31 @@ void Host::SwitchTo(std::size_t index)
   }
   active_ = index;
   auto& app = kApps[active_].get();
-  app.Shutdown();
-  if (!app.Init({.caps = caps_, .allocator = &allocator_})) {
-    ESP_LOGE(kTag, "app init failed: %s", app.Name());
+  const AppEntry& entry = kApps[active_];
+  const int16_t canvas_w = entry.canvas_w > 0 ? entry.canvas_w : 720;
+  const int16_t canvas_h = entry.canvas_h > 0 ? entry.canvas_h : 720;
+  if (!backend_.ConfigureCanvas(canvas_w, canvas_h, 0x0000)) {
+    ESP_LOGE(kTag, "canvas %dx%d rejected by the backend", canvas_w, canvas_h);
+  }
+  caps_ = backend_.Caps();
+  CreateCompositor();
+  const int64_t switch_start = esp_timer_get_time();
+  int64_t shutdown_us = 0;
+  int64_t init_us = 0;
+  const int64_t heap_before = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  /* Apps stay resident after their first activation: re-running Init() on every
+   * visit costs 6-12 s on the heavy demos and shows up as a frozen screen. */
+  if (!initialized_[active_]) {
+    if (!app.Init({.caps = caps_, .allocator = &allocator_})) {
+      ESP_LOGE(kTag, "app init failed: %s", app.Name());
+    }
+    initialized_[active_] = true;
+    init_us = esp_timer_get_time() - switch_start;
   }
   app_start_us_ = esp_timer_get_time();
+  ESP_LOGI(kTag, "switch %s: shutdown %d ms, init %d ms, psram %d KB -> %d KB", app.Name(),
+           (int)(shutdown_us / 1000), (int)(init_us / 1000), (int)(heap_before / 1024),
+           (int)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
   frames_since_switch_ = 0;
   switch_deadline_us_ = app_start_us_ + (int64_t)CONFIG_APP_UI_AUTO_CYCLE_MS * 1000;
   ESP_LOGI(kTag, "active app %u/%u: %s (%dx%d)", (unsigned)(active_ + 1), (unsigned)kAppCount,
@@ -271,12 +314,20 @@ void Host::Run()
       }
       const auto status = stats.status;
       if (status != RenderStatus::kOk && status != RenderStatus::kIdle) {
-        ESP_LOGE(kTag, "render failed: %d", static_cast<int>(status));
-        break;
+        /* Log and keep going: a single rejected frame must not kill the UI. */
+        ESP_LOGE(kTag, "render failed: %d (%ux%u strips %dx%d)", static_cast<int>(status),
+                 (unsigned)caps_.width, (unsigned)caps_.height, backend_.strip_width(),
+                 backend_.strip_height());
+        vTaskDelay(pdMS_TO_TICKS(50));
       }
       int64_t submit_us = 0;
       if (status == RenderStatus::kOk) {
         frames_since_switch_++;
+        if (frames_since_switch_ == 1) {
+          ESP_LOGI(kTag, "%s first frame: %d ms (dirty %u px, %u bands)", app.Name(),
+                   (int)(elapsed_us / 1000), (unsigned)stats.dirty_pixels,
+                   (unsigned)stats.dirty_rect_count);
+        }
       }
       if (status == RenderStatus::kOk) {
         rendered_frame = true;
@@ -341,6 +392,8 @@ void HostTask(void*)
   }
   host->SwitchTo(0);
   host->Run();
+  /* Run() only returns on a fatal display error; keep the task well defined. */
+  vTaskDelete(nullptr);
 }
 
 extern "C" void s86_ui_task(void* arg) { HostTask(arg); }
