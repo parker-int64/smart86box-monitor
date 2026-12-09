@@ -1,0 +1,34 @@
+# ESP-IDF build output
+build/
+build_cp/
+build*/
+log/
+logs/
+
+# per-checkout configuration (sdkconfig.defaults is tracked)
+sdkconfig
+sdkconfig.old
+sdkconfig.ci
+
+# managed components / lock file are re-resolved by the component manager
+managed_components/
+dependencies.lock
+
+# tooling caches
+.cache/
+.venv/
+__pycache__/
+*.pyc
+
+# baked-asset download caches (regenerate with prepare_assets.py; the baked
+# headers under main/ui/apps/*/generated/ stay tracked so a build needs no Pillow)
+main/ui/apps/*/assets_dl/
+
+# co-processor firmware image (built by tools/build_cp_firmware.sh)
+c6_fw.bin
+
+# editor / OS noise
+.DS_Store
+.vscode/
+.idea/
+*.swp

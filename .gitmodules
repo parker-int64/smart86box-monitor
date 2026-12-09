@@ -1,0 +1,3 @@
+[submodule "third_party/mooncake_ui"]
+	path = third_party/mooncake_ui
+	url = https://github.com/Forairaaaaa/mooncake-ui.git

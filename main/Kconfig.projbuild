@@ -1,0 +1,45 @@
+menu "smart86box monitor"
+
+    config APP_WIFI_SSID
+        string "Wi-Fi SSID"
+        default "myssid"
+
+    config APP_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default "mypassword"
+
+    config APP_HOSTED_OTA_ON_BOOT
+        bool "Update co-processor firmware on boot"
+        default n
+        help
+            Reads the co-processor application image from APP_HOSTED_OTA_PARTITION,
+            pushes it over SDIO and activates it. The host restarts afterwards.
+
+    config APP_PROV_NAME_PREFIX
+        string "SoftAP name prefix (<prefix>-<last 3 MAC bytes>)"
+        default "smart86box"
+
+    config APP_PROV_POP
+        string "Proof of possession for security 1"
+        default "smart86"
+
+    config APP_PROV_FORCE_REPROVISION
+        bool "Erase stored Wi-Fi credentials on every boot"
+        default n
+        help
+            Development switch: keeps the device in provisioning mode.
+
+    config APP_HOSTED_OTA_PARTITION
+        string "Co-processor firmware partition label"
+        default "c6_fw"
+        depends on APP_HOSTED_OTA_ON_BOOT
+
+    config APP_UI_AUTO_CYCLE_MS
+        int "Auto cycle the ported demos every N ms (0 disables)"
+        default 25000
+
+    config APP_UI_DUAL_CORE
+        bool "Rasterize on both cores (CPU0 UI + CPU1 worker)"
+        default y
+
+endmenu
